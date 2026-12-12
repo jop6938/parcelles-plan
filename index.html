@@ -46,6 +46,8 @@
   #msg.err{background:#fff1f0;border-color:#e5b4ae}
   .geo{width:34px;height:34px;font-size:18px;line-height:30px;background:#fff;border:2px solid rgba(0,0,0,.2);border-radius:4px;cursor:pointer;padding:0}
   .geo.on{background:#1e63c9;color:#fff}
+  .recal{display:block;margin-top:6px}
+  .recal.on{background:#e08a1e}
   #gps{position:fixed;left:10px;bottom:28px;z-index:900;max-width:calc(100% - 20px);background:rgba(255,255,255,.95);border:1px solid #999;border-radius:8px;padding:7px 10px;font-size:13.5px;display:none;cursor:pointer;box-shadow:0 1px 5px rgba(0,0,0,.3)}
   #toggle{display:none}
   .lbl{display:inline-block;transform:translate(-50%,-50%);background:rgba(255,255,255,.82);border:1px solid #888;border-radius:4px;padding:0 3px;font:600 11px/15px system-ui;white-space:nowrap;color:#333;text-align:center;pointer-events:none}
@@ -493,10 +495,46 @@ function bearing(a,b){
   return DIRS[Math.round(deg/45) % 8];
 }
 let watchId = null, meDot = null, meCircle = null, meLine = null, firstFix = true, lastLL = null;
+// Recalage de session : decalage (en degres) ajoute a chaque position GPS brute
+let off = null, rawLL = null, lastPos = null, recalMode = false;
+const offMeters = () => off ? Math.round(rawLL ? rawLL.distanceTo(L.latLng(rawLL.lat+off.lat, rawLL.lng+off.lng)) : 0) : 0;
+function nearestVertexAll(ll, maxM){
+  let best = null;
+  const consider = v => { const d = ll.distanceTo(v); if (d <= maxM && (!best || d < best.d)) best = { d, v }; };
+  MES.forEach(p => p._verts && p._verts.forEach(consider));
+  if (best) return best.v;
+  const pad = maxM / 111000, b = L.latLngBounds([ll.lat-pad, ll.lng-pad*1.5], [ll.lat+pad, ll.lng+pad*1.5]);
+  for (const c of cadastreFeatures){
+    if (!c.layer.getBounds().intersects(b)) continue;
+    polysOf(c.geom).forEach(rings => rings.forEach(r => r.forEach(pt => consider(L.latLng(pt[1], pt[0])))));
+  }
+  return best && best.v;
+}
+function setRecalBtns(){
+  const a = document.querySelector('.recal'), c = document.querySelector('.recalx');
+  if (a) a.classList.toggle('on', recalMode || !!off);
+  if (c) c.style.display = off ? 'block' : 'none';
+}
+function startRecal(){
+  if (watchId === null || !rawLL) return showMsg("Active d'abord la position (bouton 📍) et attends le point bleu.", true);
+  recalMode = !recalMode; setRecalBtns();
+  showMsg(recalMode ? "Recalage : place-toi sur un angle dont tu es sûr, puis touche cet angle sur la carte (zoome si besoin)." : 'Recalage annulé.', false);
+}
+function clearRecal(){ off = null; recalMode = false; setRecalBtns(); if (lastPos) onPos(lastPos); showMsg('Recalage retiré : position GPS brute.', false); }
+map.on('click', e => {
+  if (!recalMode || !rawLL) return;
+  const v = nearestVertexAll(e.latlng, 25);
+  if (!v) return showMsg("Pas d'angle de parcelle à moins de 25 m de ton doigt. Zoome et touche plus près de l'angle.", true);
+  off = { lat: v.lat - rawLL.lat, lng: v.lng - rawLL.lng }; recalMode = false; setRecalBtns();
+  if (lastPos) onPos(lastPos);
+  showMsg('Recalé : la position est décalée de ' + offMeters() + " m. Les autres angles devraient maintenant être mieux placés. Le recalage dure jusqu'à la fermeture de l'application.", false);
+});
 
 function onPos(pos){
+  lastPos = pos;
   const { latitude:lat, longitude:lng, accuracy } = pos.coords;
-  const ll = L.latLng(lat, lng); lastLL = ll;
+  rawLL = L.latLng(lat, lng);
+  const ll = off ? L.latLng(lat + off.lat, lng + off.lng) : rawLL; lastLL = ll;
   if (!meDot){
     meCircle = L.circle(ll, { radius:accuracy, color:'#1e63c9', weight:1, fillOpacity:.12, interactive:false }).addTo(map);
     meDot = L.circleMarker(ll, { radius:8, color:'#fff', weight:3, fillColor:'#1e63c9', fillOpacity:1, interactive:false }).addTo(map);
@@ -516,7 +554,8 @@ function onPos(pos){
   for (const p of cand) for (const v of p._verts){
     const d = ll.distanceTo(v); if (!best || d < best.d) best = { d, v, p };
   }
-  let l1 = '±' + Math.round(accuracy) + ' m · ' + (here
+  meDot.setStyle({ fillColor: off ? '#e08a1e' : '#1e63c9' });
+  let l1 = (off ? '🎯 recalé (' + offMeters() + ' m) · ' : '') + '±' + Math.round(accuracy) + ' m · ' + (here
     ? 'Sur ' + (nbCommunes() > 1 ? nomCommune(here.insee) + ' ' : '') + here.k.sec + ' ' + here.k.num + (mine ? ' ★ ' + mine.lieudit.toLowerCase() : ' (pas à nous)')
     : 'Hors cadastre');
   let l2 = '';
@@ -536,7 +575,7 @@ function onGeoErr(e){
 }
 function stopGeo(){
   if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-  watchId = null; lastLL = null;
+  watchId = null; lastLL = null; rawLL = null; lastPos = null; recalMode = false; setRecalBtns();
   [meDot, meCircle, meLine].forEach(l => l && map.removeLayer(l)); meDot = meCircle = meLine = null;
   $('gps').style.display = 'none'; document.querySelector('.geo').classList.remove('on');
 }
@@ -550,6 +589,12 @@ const GeoCtl = L.Control.extend({ onAdd(){
   const b = L.DomUtil.create('button', 'geo'); b.type = 'button'; b.textContent = '📍'; b.title = 'Ma position';
   L.DomEvent.disableClickPropagation(b); b.onclick = toggleGeo; return b; } });
 new GeoCtl({ position:'topleft' }).addTo(map);
+const RecalCtl = L.Control.extend({ onAdd(){
+  const d = L.DomUtil.create('div');
+  const a = L.DomUtil.create('button', 'geo recal', d); a.type = 'button'; a.textContent = '🎯'; a.title = 'Recaler sur un angle connu';
+  const c = L.DomUtil.create('button', 'geo recalx', d); c.type = 'button'; c.textContent = '✖'; c.title = 'Retirer le recalage'; c.style.display = 'none'; c.style.marginTop = '6px';
+  L.DomEvent.disableClickPropagation(d); a.onclick = startRecal; c.onclick = clearRecal; return d; } });
+new RecalCtl({ position:'topleft' }).addTo(map);
 $('gps').onclick = () => { if (lastLL) map.setView(lastLL, Math.max(map.getZoom(), 18)); };
 
 /* ---------- Export, partage, hors-ligne ---------- */
